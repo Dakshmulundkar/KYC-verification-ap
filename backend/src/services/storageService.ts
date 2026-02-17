@@ -1,11 +1,12 @@
-import crypto from 'crypto';
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getDB } from '../config/database';
+import { encryptFile, decryptFile, calculateChecksum } from '../utils/encryption';
+import { Document, DOCUMENT_COLLECTION } from '../models/Document';
+import { v4 as uuidv4 } from 'uuid';
 
 export class StorageService {
   private s3Client: S3Client;
   private bucketName: string;
-  private encryptionKey: Buffer;
 
   constructor() {
     this.s3Client = new S3Client({
@@ -15,102 +16,124 @@ export class StorageService {
         secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || '',
       },
     });
-    this.bucketName = process.env.S3_BUCKET_NAME || 'kyc-documents';
-    
-    // Use environment variable or generate a key (in production, use proper key management)
-    const keyString = process.env.ENCRYPTION_KEY || 'default_32_character_key_change_me!';
-    this.encryptionKey = Buffer.from(keyString.padEnd(32, '0').slice(0, 32));
+    this.bucketName = process.env.S3_BUCKET_NAME || 'kyc-documents-dev';
   }
 
-  encryptFile(buffer: Buffer, userId: string): { encrypted: Buffer; keyId: string } {
-    // Generate unique IV for each encryption
-    const iv = crypto.randomBytes(16);
-    
-    // Create cipher
-    const cipher = crypto.createCipheriv('aes-256-cbc', this.encryptionKey, iv);
-    
-    // Encrypt
-    const encrypted = Buffer.concat([cipher.update(buffer), cipher.final()]);
-    
-    // Prepend IV to encrypted data
-    const encryptedWithIV = Buffer.concat([iv, encrypted]);
-    
-    // Generate key ID (in production, use proper key management service)
-    const keyId = `key_${userId}_${Date.now()}`;
-    
-    return { encrypted: encryptedWithIV, keyId };
-  }
-
-  decryptFile(encryptedBuffer: Buffer): Buffer {
-    // Extract IV from the beginning
-    const iv = encryptedBuffer.slice(0, 16);
-    const encrypted = encryptedBuffer.slice(16);
-    
-    // Create decipher
-    const decipher = crypto.createDecipheriv('aes-256-cbc', this.encryptionKey, iv);
-    
-    // Decrypt
-    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
-    
-    return decrypted;
-  }
-
+  /**
+   * Upload document to S3 with encryption
+   */
   async uploadToS3(
     buffer: Buffer,
     userId: string,
     documentType: string,
     documentId: string
-  ): Promise<string> {
-    // Encrypt the file
-    const { encrypted, keyId } = this.encryptFile(buffer, userId);
-    
-    // Generate S3 key
-    const s3Key = `encrypted/${userId}/${documentType}_${documentId}.enc`;
-    
+  ): Promise<{ s3Path: string; encryptedPath: string; keyId: string; checksum: string }> {
     try {
-      // Upload to S3
+      // Calculate checksum before encryption
+      const checksum = calculateChecksum(buffer);
+      
+      // Encrypt the file
+      const { encryptedData, iv, keyId } = encryptFile(buffer);
+      
+      // Generate S3 keys
+      const s3Key = `documents/${userId}/${documentType}_${documentId}.jpg`;
+      const encryptedS3Key = `encrypted/${userId}/${documentType}_${documentId}.enc`;
+      
+      // Upload encrypted file to S3
       const command = new PutObjectCommand({
         Bucket: this.bucketName,
-        Key: s3Key,
-        Body: encrypted,
+        Key: encryptedS3Key,
+        Body: encryptedData,
         ContentType: 'application/octet-stream',
         Metadata: {
           userId,
           documentType,
           documentId,
           keyId,
+          iv,
+          checksum,
         },
       });
       
       await this.s3Client.send(command);
       
-      return `s3://${this.bucketName}/${s3Key}`;
+      return {
+        s3Path: `s3://${this.bucketName}/${s3Key}`,
+        encryptedPath: `s3://${this.bucketName}/${encryptedS3Key}`,
+        keyId,
+        checksum
+      };
     } catch (error) {
       console.error('S3 upload error:', error);
       throw new Error('Failed to upload document to S3');
     }
   }
 
-  async saveMetadata(documentData: any): Promise<void> {
+  /**
+   * Download and decrypt document from S3
+   */
+  async downloadFromS3(encryptedPath: string, iv: string): Promise<Buffer> {
+    try {
+      // Parse S3 path
+      const match = encryptedPath.match(/s3:\/\/([^\/]+)\/(.+)/);
+      if (!match) {
+        throw new Error('Invalid S3 path format');
+      }
+      
+      const [, bucket, key] = match;
+      
+      // Download from S3
+      const command = new GetObjectCommand({
+        Bucket: bucket,
+        Key: key,
+      });
+      
+      const response = await this.s3Client.send(command);
+      const encryptedData = await this.streamToBuffer(response.Body as any);
+      
+      // Decrypt
+      const decrypted = decryptFile(encryptedData, iv);
+      
+      return decrypted;
+    } catch (error) {
+      console.error('S3 download error:', error);
+      throw new Error('Failed to download document from S3');
+    }
+  }
+
+  /**
+   * Save document metadata to MongoDB
+   */
+  async saveMetadata(documentData: Partial<Document>): Promise<void> {
     const db = getDB();
-    const collection = db.collection('documents');
+    const collection = db.collection(DOCUMENT_COLLECTION);
     
     await collection.insertOne({
       ...documentData,
-      created_at: new Date(),
+      uploaded_at: new Date(),
     });
   }
 
-  async getDocumentMetadata(documentId: string): Promise<any> {
+  /**
+   * Get document metadata by ID
+   */
+  async getDocumentMetadata(documentId: string): Promise<Document | null> {
     const db = getDB();
-    const collection = db.collection('documents');
+    const collection = db.collection<Document>(DOCUMENT_COLLECTION);
     
     return await collection.findOne({ document_id: documentId });
   }
 
-  async updateDocumentStatus(documentId: string, status: string, updates: any = {}): Promise<void> {
+  /**
+   * Update document status and metadata
+   */
+  async updateDocumentStatus(
+    documentId: string, 
+    status: string, 
+    updates: any = {}
+  ): Promise<void> {
     const db = getDB();
-    const collection = db.collection('documents');
+    const collection = db.collection(DOCUMENT_COLLECTION);
     
     await collection.updateOne(
       { document_id: documentId },
@@ -118,16 +141,69 @@ export class StorageService {
         $set: {
           status,
           ...updates,
-          updated_at: new Date(),
+          validated_at: new Date(),
         },
       }
     );
   }
 
-  async getUserDocuments(userId: string): Promise<any[]> {
+  /**
+   * Get all documents for a user
+   */
+  async getUserDocuments(userId: string): Promise<Document[]> {
     const db = getDB();
-    const collection = db.collection('documents');
+    const collection = db.collection<Document>(DOCUMENT_COLLECTION);
     
-    return await collection.find({ user_id: userId }).toArray();
+    return await collection.find({ user_id: userId }).sort({ uploaded_at: -1 }).toArray();
+  }
+
+  /**
+   * Get documents by type for a user
+   */
+  async getUserDocumentsByType(userId: string, documentType: string): Promise<Document[]> {
+    const db = getDB();
+    const collection = db.collection<Document>(DOCUMENT_COLLECTION);
+    
+    return await collection.find({ 
+      user_id: userId, 
+      document_type: documentType 
+    }).toArray();
+  }
+
+  /**
+   * Delete document (mark as deleted, don't actually delete)
+   */
+  async deleteDocument(documentId: string): Promise<void> {
+    const db = getDB();
+    const collection = db.collection(DOCUMENT_COLLECTION);
+    
+    await collection.updateOne(
+      { document_id: documentId },
+      {
+        $set: {
+          status: 'deleted',
+          deleted_at: new Date(),
+        },
+      }
+    );
+  }
+
+  /**
+   * Helper to convert stream to buffer
+   */
+  private async streamToBuffer(stream: any): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+      stream.on('error', reject);
+      stream.on('end', () => resolve(Buffer.concat(chunks)));
+    });
+  }
+
+  /**
+   * Generate unique document ID
+   */
+  generateDocumentId(): string {
+    return `doc_${uuidv4()}`;
   }
 }

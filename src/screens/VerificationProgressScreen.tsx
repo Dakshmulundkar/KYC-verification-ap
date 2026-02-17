@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, ScrollView } from 'react-native';
-import { Title, Paragraph, Card, ProgressBar, List, Button } from 'react-native-paper';
+import { View, StyleSheet, ScrollView, Alert } from 'react-native';
+import { Title, Paragraph, Card, ProgressBar, List, Button, Chip, Divider } from 'react-native-paper';
 import { useTranslation } from 'react-i18next';
 import * as Speech from 'expo-speech';
 import axios from 'axios';
+import * as FileSystem from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
 
 const BACKEND_URL = 'http://localhost:3000';
 
@@ -12,6 +14,8 @@ export default function VerificationProgressScreen() {
   const [verificationId, setVerificationId] = useState<string | null>(null);
   const [verificationData, setVerificationData] = useState<any>(null);
   const [loading, setLoading] = useState(false);
+  const [estimatedTimeRemaining, setEstimatedTimeRemaining] = useState<number | null>(null);
+  const [downloadingReport, setDownloadingReport] = useState(false);
 
   useEffect(() => {
     // Auto-voice screen text when entering
@@ -93,9 +97,81 @@ export default function VerificationProgressScreen() {
         params: { verification_id: verificationId },
       });
       setVerificationData(response.data);
+      
+      // Calculate estimated time remaining
+      if (response.data.status === 'in_progress') {
+        const checks = response.data.checks || {};
+        const checksArray = Object.values(checks);
+        const completedChecks = checksArray.filter((c: any) => c?.status === 'completed').length;
+        const totalChecks = checksArray.length;
+        const remainingChecks = totalChecks - completedChecks;
+        
+        // Estimate 10 seconds per check
+        const estimatedSeconds = remainingChecks * 10;
+        setEstimatedTimeRemaining(estimatedSeconds);
+      } else {
+        setEstimatedTimeRemaining(null);
+      }
     } catch (error) {
       console.error('Poll status error:', error);
     }
+  };
+
+  const downloadReport = async () => {
+    if (!verificationId) return;
+    
+    setDownloadingReport(true);
+    try {
+      const response = await axios.get(`${BACKEND_URL}/api/verification/report`, {
+        params: { verification_id: verificationId },
+        responseType: 'blob',
+      });
+      
+      const fileUri = `${FileSystem.documentDirectory}verification_report_${verificationId}.pdf`;
+      
+      // Convert blob to base64
+      const reader = new FileReader();
+      reader.readAsDataURL(response.data);
+      reader.onloadend = async () => {
+        const base64data = reader.result as string;
+        const base64 = base64data.split(',')[1];
+        
+        await FileSystem.writeAsStringAsync(fileUri, base64, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+        
+        // Share the file
+        if (await Sharing.isAvailableAsync()) {
+          await Sharing.shareAsync(fileUri);
+        } else {
+          Alert.alert('Success', `Report saved to ${fileUri}`);
+        }
+      };
+    } catch (error) {
+      console.error('Download report error:', error);
+      Alert.alert('Error', 'Failed to download report');
+    } finally {
+      setDownloadingReport(false);
+    }
+  };
+
+  const reuploadDocuments = () => {
+    // Navigate to document upload screen
+    Alert.alert('Re-upload', 'Navigate to document upload screen');
+  };
+
+  const proceedAnyway = () => {
+    Alert.alert(
+      'Proceed Anyway',
+      'Your verification score is between 70-80%. You can proceed but some banks may require additional verification.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Proceed', onPress: () => {
+          // Navigate to bank selection
+          Alert.alert('Success', 'Proceeding to bank selection');
+        }},
+      ]
+    );
   };
 
   const getCheckIcon = (confidence: number) => {
@@ -175,6 +251,16 @@ export default function VerificationProgressScreen() {
             <Paragraph style={styles.progressText}>
               {completedChecks}/{checksArray.length} Checks Complete
             </Paragraph>
+            {estimatedTimeRemaining !== null && (
+              <Paragraph style={styles.estimatedTime}>
+                ⏱️ Estimated time remaining: {Math.ceil(estimatedTimeRemaining / 60)} minutes
+              </Paragraph>
+            )}
+            {verificationData.status === 'in_progress' && (
+              <Chip icon="information" style={styles.statusChip}>
+                Verification in progress...
+              </Chip>
+            )}
           </Card.Content>
         </Card>
 
@@ -209,9 +295,77 @@ export default function VerificationProgressScreen() {
                   ? 'Identity verified successfully. You can proceed with your application.'
                   : 'Some checks need review. Please check the details above.'}
               </Paragraph>
-              <Button mode="contained" style={styles.button}>
-                View Detailed Report
-              </Button>
+              
+              <Divider style={styles.divider} />
+              
+              {verificationData.can_proceed ? (
+                <>
+                  <Button 
+                    mode="contained" 
+                    style={styles.button}
+                    onPress={downloadReport}
+                    loading={downloadingReport}
+                    icon="download"
+                  >
+                    Download Verification Report
+                  </Button>
+                  <Button 
+                    mode="contained" 
+                    style={styles.button}
+                    icon="bank"
+                  >
+                    Continue to Bank Selection
+                  </Button>
+                </>
+              ) : (
+                <>
+                  {verificationData.issues && verificationData.issues.length > 0 && (
+                    <View style={styles.issuesContainer}>
+                      <Title style={styles.issuesTitle}>Issues Detected:</Title>
+                      {verificationData.issues.map((issue: any, index: number) => (
+                        <Card key={index} style={styles.issueCard}>
+                          <Card.Content>
+                            <Paragraph style={styles.issueMessage}>
+                              {issue.severity === 'high' ? '🔴' : '🟡'} {issue.message}
+                            </Paragraph>
+                            <Paragraph style={styles.issueSuggestion}>
+                              💡 {issue.suggestion}
+                            </Paragraph>
+                          </Card.Content>
+                        </Card>
+                      ))}
+                    </View>
+                  )}
+                  
+                  <Button 
+                    mode="contained" 
+                    style={styles.button}
+                    onPress={reuploadDocuments}
+                    icon="upload"
+                  >
+                    Re-upload Documents
+                  </Button>
+                  
+                  {verificationData.overall_score >= 70 && verificationData.overall_score < 80 && (
+                    <Button 
+                      mode="outlined" 
+                      style={styles.button}
+                      onPress={proceedAnyway}
+                    >
+                      Proceed Anyway (Score: {verificationData.overall_score}%)
+                    </Button>
+                  )}
+                  
+                  <Button 
+                    mode="text" 
+                    style={styles.button}
+                    onPress={downloadReport}
+                    loading={downloadingReport}
+                  >
+                    Download Detailed Report
+                  </Button>
+                </>
+              )}
             </Card.Content>
           </Card>
         )}
@@ -247,5 +401,38 @@ const styles = StyleSheet.create({
   },
   button: {
     marginTop: 16,
+  },
+  estimatedTime: {
+    marginTop: 8,
+    textAlign: 'center',
+    fontStyle: 'italic',
+    color: '#666',
+  },
+  statusChip: {
+    marginTop: 12,
+    alignSelf: 'center',
+  },
+  divider: {
+    marginVertical: 16,
+  },
+  issuesContainer: {
+    marginBottom: 16,
+  },
+  issuesTitle: {
+    fontSize: 18,
+    marginBottom: 8,
+    color: '#f44336',
+  },
+  issueCard: {
+    marginBottom: 8,
+    backgroundColor: '#fff3e0',
+  },
+  issueMessage: {
+    fontWeight: 'bold',
+    marginBottom: 4,
+  },
+  issueSuggestion: {
+    fontStyle: 'italic',
+    color: '#666',
   },
 });

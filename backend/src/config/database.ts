@@ -1,4 +1,5 @@
 import { MongoClient, Db } from 'mongodb';
+import { initializeDatabase } from './initDatabase';
 
 let db: Db;
 let client: MongoClient;
@@ -10,6 +11,10 @@ export const connectDB = async (): Promise<Db> => {
     await client.connect();
     db = client.db();
     console.log('Connected to MongoDB');
+    
+    // Initialize database (create collections and indexes)
+    await initializeDatabase(db);
+    
     return db;
   } catch (error) {
     console.error('MongoDB connection error:', error);
